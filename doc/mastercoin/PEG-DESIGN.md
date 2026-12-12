@@ -9,14 +9,23 @@ this document says so in §11 ("Known residuals") instead of designing around
 it silently. A participant who reads §11 and buys in anyway has taken a
 disclosed, priced risk. That is the standard this design is written to.
 
-Source note: the red-team report `doc/mastercoin/PEG-REDTEAM.md` (branch
-`muse/20261211-2254-peg-redteam`) had **not** landed when this document was
-written — the branch was checked on the remote at the start of the run and
-again before writing. This document therefore answers the seeded break list
-(items (a)–(g) below) plus the full adversarial map from #38. If the red-team
-report lands with additional confirmed breaks, they are to be answered in a
-follow-up revision of this document before implementation starts; §11 lists
-the residuals this document already concedes.
+Source note: this document was originally written against the seeded break
+list (items (a)–(g) below) plus the full adversarial map from #38, before the
+red-team report landed. **Reconciliation (2026-12-12):** the red-team report
+`doc/mastercoin/PEG-REDTEAM.md` has since landed on `maintained` alongside
+this document, and every finding and amendment in it (§2.1–§2.12, §3.1–§3.12,
+the §4 re-attacks, and the §5 summary conditions) has been checked against
+this spec. The gaps that check found — bond-supply dilution (§3.1), bond-side
+freezing eligibility (§3.2), the per-consumer tally table (§3.4), Phase A
+naming (§3.8), divisibility and residual dust (§3.9), the fuzz precondition
+(§3.11), and issuer lock-in (§3.12) — are closed by the amendments folded
+into §4.1, §4.2, §6.1, §6.2, §7.1, §11 and §12 of this revision. Two red-team
+recommendations are answered by a deliberate, reasoned alternative rather
+than adopted literally, and the spec says so at the point of decision:
+oracle silence defers settlement instead of falling back to Phase A terms
+(§8.3; the red team's own §4.4 shows the fallback is itself an attack
+surface), and the §2.3 supply cap is the per-operand `INT64_MAX` bound whose
+128-bit product cannot overflow (§6.1), rather than a lower nominal cap.
 
 ## 1. The design as settled (recap, normative)
 
@@ -113,7 +122,8 @@ behaves as it does today for unflagged properties.
 |---|---|
 | 55 grant | **Invalid.** Supply enters only via 58, against locked bond |
 | 56 revoke | Valid **only** against the issuer's own free `BALANCE` of the flagged property. It can never touch `BOND_RESERVE`, `REDEEM_RESERVE`, or any other address's balance. (Type 56 itself is unchanged for unflagged properties — "leave 56 alone" in #38 means the type is not redesigned; its reach on flagged properties is what is restricted.) Revoking own free balance only ever raises coverage, so the remaining power is harmless |
-| 70 change issuer | Valid, but: the bond does not move. `BOND_RESERVE` stays on the depositing addresses (§6); the new issuer inherits the redemption obligation and may deposit additional bond, and pending withdrawal requests by the old issuer are cancelled by the change. There is no way to change issuer and take the bond in the same step |
+| 70 change issuer | **Invalid while the fund is live** — i.e. while supply > 0 or `bond_total` > 0 (red-team §3.12: the accountable issuer is the creating issuer for the life of the fund). Valid only once the fund is fully wound down (supply = 0 and bond = 0); an issuer who must rotate keys winds the fund down and re-flags. When a change does execute on a wound-down property, pending withdrawal requests by the old issuer are cancelled by the change |
+| Delegation changes (feature 17) | **Invalid while the fund is live** (supply > 0 or `bond_total` > 0), on the same §3.12 ground: a delegate must not acquire issuance-adjacent powers the flag restrictions fence off. The delegate set at creation governs for the life of the fund |
 | 71 enable freezing | **Invalid** on flagged properties. A flagged property can never have freezing enabled. This removes the freeze weapon against redeemers entirely rather than policing its use |
 | 72 disable freezing | Invalid (moot — freezing can never be on) |
 | 185 freeze / 186 unfreeze | Invalid on flagged properties (freezing is never enabled, so 185 already fails today; this line makes the intent explicit and testable) |
@@ -136,6 +146,27 @@ of the peg. Rules at flag time and at every deposit:
    the rules above like anything else — but §11 records why it is a bad
    bond in practice (dead mint/redemption pipeline on this chain, external
    freeze power over the escrow addresses).
+5. **Freezing-enabled bond is ineligible (red-team §3.2).** A property with
+   freezing enabled (type 71 active) is ineligible as bond, checked at flag
+   time and at every deposit. If freezing is enabled on a property that is
+   already bonded, further deposits are invalid and, in Phase B, type 58
+   issuance is invalid while it remains enabled — the bond issuer must not
+   hold a lever over the escrow (§4.1 already makes settlement itself
+   freeze-proof; this rule removes the lever over entry).
+6. **Bond-supply dilution freezes issuance (red-team §3.1).** The bond
+   property's total supply is recorded in the Entry at the first deposit
+   (`bond_supply_at_deposit`, §9.2). Any later increase in the bond
+   property's total supply (e.g. a type 55 grant by its issuer) makes
+   type 58 issuance invalid in both phases until the issuer records a new
+   deposit that re-establishes the recorded supply baseline. Printing more
+   bond therefore visibly freezes the peg's own issuance — the
+   supply-adjusted tightening §3.1 requires — instead of silently diluting
+   escrowed units. Redemption is never affected.
+7. **Divisibility match, Phase A (red-team §3.9).** For a Phase A flag, the
+   bond property and the flagged property must share the same divisibility;
+   a mismatched flag is invalid at creation. (Phase B's §7.2 formula
+   normalises by each property's divisibility, so the rule is Phase A only,
+   where the fixed unit ratio makes mismatch a confiscation channel.)
 
 Residual collusion between two distinct issuers is real and is disclosed in
 §11; the protocol cannot distinguish colluding keys from honest ones.
@@ -301,6 +332,13 @@ logic-math, and RPC display code alike:
    the redeemer the floor; the fractional remainder simply stays in
    `BOND_RESERVE`. No dust is minted, burned, or paid to the issuer. Over
    many redemptions the fund keeps the crumbs — the safe direction.
+6. **Residual dust at zero supply (red-team §3.9).** When supply reaches
+   zero, any `BOND_RESERVE` remainder attributable solely to floor rounding
+   across settled epochs (bounded by one bond base unit per settled
+   request) is **unspendable in the reserve** — it is not payable to the
+   issuer or any depositor via type 60, which removes the incentive to
+   engineer the endgame. Genuine excess above that rounding bound remains
+   withdrawable under §5's excess rule.
 
 ### 6.2 The bond tally reserve (seeded break (f))
 
@@ -315,6 +353,28 @@ logic-math, and RPC display code alike:
 Appending (not inserting) keeps the numeric values of the existing five
 tally types unchanged. `getMoneyReserved()` must include both new reserves
 so existing "available vs reserved" callers stay honest.
+
+**Per-consumer tally table (red-team §3.4 — no defaults, every consumer is
+named):**
+
+| Consumer | `BOND_RESERVE` | `REDEEM_RESERVE` |
+|---|---|---|
+| `getMoneyReserved()` | Included | Included |
+| Available-balance checks (send paths) | Excluded from available (locked) | Excluded from available (queued) |
+| DEx / MetaDEx reserve paths | Not usable as offer/accept reserve; a deposit or trade must not draw on it | Not usable; queued units are claim-locked until settlement or cancellation |
+| RPC balance reporting | Reported as its own field, never folded into available balance | Reported as its own field, never folded into available balance |
+| Consensus hash (§6.2 below) | Included | Included |
+| Protocol settlement (§7.2) | Debited directly (not via the send path, §4.1) | Debited (burn) at settlement |
+
+**Derived state (red-team §3.4).** Coverage and issuance-freeze state are
+**computed from tallies and attestation state at validation time, never
+stored as an authoritative flag** on the Entry. The stored Entry fields
+`bond_total` and `last_price` (§9.2) are checkpoint/display copies that
+must always equal the derived values and must be rebuilt from tallies and
+the attestation record on reindex or reorg; a stored value that disagrees
+with the derived value is a bug, and validation follows the derived value.
+Derived state rewinds correctly under reorg by construction; stored state
+does not.
 
 **Reorg safety:** these are ordinary tally balances. They are updated only
 inside block processing, persisted through the same tally persistence as
@@ -360,6 +420,12 @@ epoch `e` locks epoch `e`'s factor, and if the bond falls, epoch `e+1`'s
 factor is worse. Epochs compress that advantage to at most one epoch of
 timing (RECOMMENDATION: ~1 hour) — they do not abolish it. §11 says this
 again as a residual, because it is one.
+
+**Phase A naming (red-team §3.8).** A Phase A property guarantees units,
+not value, and must never be describable as USD-pegged: RPC and UI surfaces
+must label a `peg_mode = 1` property as in-kind / fixed-ratio (the Entry
+records the phase, §3, precisely so wallets can show it), and the words
+"USD peg" are reserved for `peg_mode = 2`.
 
 ### 7.2 Settlement math
 
@@ -533,6 +599,7 @@ of the existing `SERIALIZE_METHODS` list (after `historicalDelegates`):
 `ratio_num` / `ratio_den` (uint64), `coverage_buffer_bps` (uint16),
 `epoch_blocks` (uint16), `min_redeem` (uint64),
 `withdraw_delay_blocks` (uint16), `bond_total` (int64),
+`bond_supply_at_deposit` (int64, §4.2 rule 6),
 `last_price` (uint64), `last_attestation_block` (int32),
 the oracle address list, and the pending oracle set with its effective
 block. Following the NFT precedent noted in #38, **this bumps the DB
@@ -605,7 +672,13 @@ document states the required wording for any user-facing material:
    zero (§7.2). The protocol fails loudly — the factor is public — and
    pays nothing. Bond choice is the holder's due diligence; §4.2 only
    removes the *protocol's own* reflexive traps (self-bonding, recursive
-   pegs). USDT specifically: a Tether freeze of a depositing address does
+   pegs). Stated in the red team's words (§4.1), because they are the
+   honest ones: **the protocol guarantees the mechanics of the fund and
+   nothing about the bond's worth** — a worthless-but-scarce bond passes
+   every protocol check, and no on-chain rule can distinguish "scarce
+   because valuable" from "scarce because one person holds all of it".
+   The pilot's choice of bond is a trust decision, not a protocol
+   property. USDT specifically: a Tether freeze of a depositing address does
    not block settlement (§4.1), but Tether ending support — as it already
    has on this chain — strands the bond's off-chain value regardless of
    anything this protocol does.
@@ -624,8 +697,10 @@ document states the required wording for any user-facing material:
    regtest-first activation (§9.1), the full existing test suite plus new
    unit tests for §6.1 arithmetic at int64 boundary values, epoch
    settlement at boundary blocks, and reorg across an epoch boundary;
-   and independent review of the parser diffs before any mainnet
-   activation height is proposed.
+   fuzz targets for the three new parsers and the type 61 attestation
+   payload, run before activation (red-team §3.11 — an activation
+   precondition, not a follow-up); and independent review of the parser
+   diffs before any mainnet activation height is proposed.
 9. **Upgrade cost.** The DB format bump (§9.2) charges every node a
    reindex. There is no way to add Entry state without it in this
    codebase's serialisation scheme; the cost is accepted and disclosed.
@@ -650,6 +725,7 @@ document states the required wording for any user-facing material:
 7. RPC: create-payload helpers for 57–62 and the 54 trailing block;
    read-only display of coverage, epoch queue, last attestation age.
 8. Tests: §11.8's list, plus §6.1 boundary arithmetic and §8.3 staleness
-   deferral.
+   deferral, plus fuzz targets for the types 57–62 and type 54 trailing
+   block parsers (activation precondition, §11.8).
 
 *End of spec.*
