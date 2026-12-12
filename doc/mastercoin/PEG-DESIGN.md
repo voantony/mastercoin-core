@@ -27,6 +27,18 @@ oracle silence defers settlement instead of falling back to Phase A terms
 surface), and the §2.3 supply cap is the per-operand `INT64_MAX` bound whose
 128-bit product cannot overflow (§6.1), rather than a lower nominal cap.
 
+**Prior-art amendments (2026-12-12):** the maintainer discussion on #38
+surveyed the deployed peg systems before this spec's mechanisms were
+finalised. The record of that survey — sources, credits, and the
+ADOPT / ADAPT / REJECT / CANDIDATE verdicts — is
+`doc/mastercoin/PEG-PRIOR-ART.md`. The amendments it produced are folded
+into this revision: named coverage regimes and graduated issuance (§7.3,
+Liquity / Curve LLAMMA), the OSM-style pending price (§8.2–§8.3, MakerDAO
+OSM / Chronicle), the named invariants and amendment gates (§7.5, Fei /
+Terra as gate tests), and the Ethena-derived operator requirements (§10).
+The two CANDIDATEs (Reserve basket bond, Money On Chain junior tranche)
+are recorded in PEG-PRIOR-ART.md only and are **not** part of this spec.
+
 ## 1. The design as settled (recap, normative)
 
 - A **pegged property** is a managed property created with transaction type
@@ -465,15 +477,51 @@ a *payout* that is already queued (§7.4).
 Phase B coverage at any moment: `cov = (last_price × B) / (10^8 × S)`
 compared in basis points via §6.1 (multiply first). Rules:
 
-- Type 58 is valid only if **post-issuance** coverage ≥ `coverage_buffer_bps`
-  and the heartbeat is fresh (§8.3). Issuance therefore *opens* only above
-  the buffer.
-- Between 100% and the buffer: no new issuance; redemption continues at
-  par. The peg is intact but the cushion is gone — said in those words in
-  any user-facing text.
-- Below 100%: redemption continues at the pro-rata factor (< par). There is
-  no freeze of redemption, ever, in either phase. The failure is loud: the
-  factor is computable by anyone from public state.
+**Named regimes (prior art: Liquity, PEG-PRIOR-ART.md §2).** The coverage
+ratio places the property in exactly one of three named regimes, and the
+regime is a **publicly computable state variable**: anyone can derive it
+from `last_price`, `bond_total` and supply (§6.2 state), and RPC display of
+the current regime is required (§12, item 7).
+
+- **OPEN** — coverage ≥ `coverage_buffer_bps`. Issuance is open, subject
+  to the §8.3 freshness rule and to the graduated floor below evaluated at
+  the issuance's own size: an issuance that would land coverage inside
+  CUSHION must satisfy the sliding floor; one that lands at or above the
+  buffer is unconstrained by it.
+- **CUSHION** — 100% ≤ coverage < `coverage_buffer_bps`. The peg is intact
+  but the cushion is thin — said in those words in any user-facing text.
+  Issuance is **capacity-limited, not off** (graduated issuance, below);
+  redemption continues at par.
+- **RECOVERY** — coverage < 100%. No issuance. Redemption continues at the
+  pro-rata factor (< par). There is no freeze of redemption, ever, in
+  either phase. The failure is loud: the factor is computable by anyone
+  from public state.
+
+**Graduated issuance in the buffer zone (prior art: Curve LLAMMA's
+graduated response, adapted — PEG-PRIOR-ART.md §2).** Inside CUSHION, a
+type 58 issuing `ΔS` new units against pre-issuance supply `S` is valid
+only if the **post-issuance** coverage `cov'` (§6.1 order: 128-bit
+products, floor division, all amounts in basis points) stays at or above a
+sliding floor:
+
+```
+floor_bps(ΔS) = 10000 + (coverage_buffer_bps − 10000) × ΔS / (S + ΔS)
+cov' ≥ floor_bps(ΔS)
+```
+
+The floor rises linearly in the issued fraction `ΔS / (S + ΔS)`: a
+negligible issuance faces a floor of ≈100% and is permitted even deep in
+the zone; an issuance comparable to the whole supply faces a floor
+approaching `coverage_buffer_bps` and is in practice only possible from
+OPEN. Issuance capacity therefore shrinks smoothly to zero as a single
+issuance grows, instead of switching off at the buffer boundary. In OPEN
+the rule reduces to the pre-amendment one (post-issuance coverage ≥
+`coverage_buffer_bps` is *not* required of a graduated issuance that starts
+in OPEN and lands in CUSHION only if it also satisfies the floor formula
+evaluated at its own `ΔS` — implementations must apply the single formula
+uniformly: a type 58 is valid iff `cov' ≥ max(10000, floor_bps(ΔS))` when
+`cov' < coverage_buffer_bps`, and always valid (freshness aside) when
+`cov' ≥ coverage_buffer_bps`).
 
 Phase A has no coverage ratio to compute: type 58's full-backing check
 (§5) *is* the coverage rule, and redemption at the fixed ratio can only
@@ -502,6 +550,36 @@ backing.)
   splitting across *addresses* costs one funded address per entry and is
   disclosed as the bound it is.
 
+### 7.5 Named invariants and amendment gates (prior art: PEG-PRIOR-ART.md §2)
+
+Two invariants, proven by the round-2 worked example on issue #38, are
+properties of the settlement rule itself and are named here so future
+changes can be checked against them:
+
+- **Coverage-neutrality of pro-rata settlement.** A settlement under §7.2
+  pays every queued request the identical factor `B / S`; paying it
+  reduces `B` and `S` in the same proportion, so the coverage ratio of the
+  remaining fund is unchanged by the settlement itself. Redemption cannot
+  be a run on coverage: settling early or late in the queue changes no
+  other holder's coverage.
+- **No cliff at par.** At exactly 100% coverage, par (§7.2 Phase B par)
+  equals the pro-rata amount: `min(par(a), B × a / S)` is continuous
+  through 100%, because at `B / S` = par the two terms coincide. There is
+  no coverage level at which a one-unit change in the fund flips a
+  redemption between par and a discounted factor.
+
+Two gates bind any future amendment to this spec:
+
+- **The Fei test.** No amendment may punish exit or let any party move the
+  fund. An amendment that penalises redemption, gates it, or gives the
+  issuer, an oracle, or any other party discretion over `BOND_RESERVE`
+  movement fails this gate by definition.
+- **The Terra test.** No amendment may break coverage-neutrality or
+  introduce reflexivity (backing whose value derives from the pegged
+  property itself). An amendment that does either must say so explicitly,
+  in its own text, as a disclosed break of this invariant — it may not
+  pass silently as a compatible change.
+
 ## 8. Phase B oracles: the heartbeat (seeded break (d))
 
 The original sketch had price enter only inside the redeem transaction.
@@ -521,16 +599,34 @@ signatures the rest of the protocol uses. No oracle key can move funds.
 - Type 61 transactions from distinct oracle addresses for the same property
   within `attest_window_blocks` (RECOMMENDATION: 6) form one **attestation
   round**. When a round reaches **t** distinct oracles, the round's price
-  is the **median** of its t-or-more prices, `Entry.last_price` is set to
-  that median, and `Entry.last_attestation_block` is set to the block in
-  which the round completed.
+  is the **median** of its t-or-more prices.
+- **Pending price (prior art: MakerDAO OSM / Chronicle pending-price
+  delay, PEG-PRIOR-ART.md §2).** A completed round does **not** set
+  `Entry.last_price` directly. It sets `Entry.pending_price` to the median
+  and `Entry.pending_block` to the block in which the round completed. The
+  pending price becomes the active `Entry.last_price` **one epoch (§7.1)
+  after the round completes**: at the first epoch boundary at or after
+  `pending_block + epoch_blocks`, `last_price := pending_price`,
+  `Entry.last_attestation_block := pending_block`, and the pending fields
+  clear. Settlement (§7.2) and issuance (§7.3) always use the **active**
+  price, never the pending one. A newer round completing while a price is
+  pending replaces the pending price and restarts its one-epoch delay.
+  This structurally guarantees every redeemer a **full epoch of cancel
+  window at a known price**: any price that will settle an epoch was
+  public — as pending — for the whole preceding epoch, so a holder who
+  dislikes it can cancel under §5 before it can settle anything of theirs.
+  This resolves the deferral cancel-window problem raised in the #38
+  round-2 comment (2026-12-12); §8.3's deferral text is amended to match.
 - Median, not mean: a single wild attestation inside a round moves the
   median by at most one position. A round whose median differs from the
   previous `last_price` by more than 50% is accepted (prices do crash) but
   does **not** unfreeze issuance until a second consecutive round confirms
   a price within 10% of it — a circuit breaker on issuance only; redemption
-  settles at the latest accepted price, because freezing redemption is the
-  one thing this design never does.
+  settles at the latest **active** price (§8.2 pending-price rule), because
+  freezing redemption is the one thing this design never does. (This
+  breaker is also where the damping intuition of Reflexer's redemption
+  rate survives in this design — as a brake on issuance, never as a
+  floating redemption price; PEG-PRIOR-ART.md §2 records the rejection.)
 - MetaDEx prices are **never** an input. Painting the bond property's
   MetaDEx price ahead of an attestation (adversarial map, #38) buys the
   painter nothing: oracles attest off-chain prices, and the protocol reads
@@ -546,11 +642,15 @@ Issuance (type 58, Phase B) is valid only if
 the design lets it succeed *there* — frozen issuance is the safe failure.
 Redemption settlement in a stale epoch: settlement is **deferred**, not
 repriced — queued requests stay in `REDEEM_RESERVE`, epoch after epoch,
-until a fresh round lands, and then settle at that fresh price on the
-terms of §7.2 with the fund and supply at the close of the epoch in which
-the fresh round landed. Requests may still be cancelled while deferred
-(the cancel rule of §5 applies until the final block of the settling
-epoch). Holders are told plainly (§11): a dead oracle set means a frozen
+until a fresh round lands **and its price has become active under §8.2's
+pending-price rule**, and then settle at that active price on the terms of
+§7.2 with the fund and supply at the close of the epoch in which the price
+became active. Deferred requests therefore settle at the first **active**
+price after the stall, with the same one-epoch known-price guarantee as
+any other settlement: the price was pending, in public, for a full epoch
+before it could settle them. Requests may still be cancelled while
+deferred (the cancel rule of §5 applies until the final block of the
+settling epoch). Holders are told plainly (§11): a dead oracle set means a frozen
 peg — no issuance, no settlement — until the issuer rotates the set by
 type 62 (timelocked) or oracles resume. There is no emergency price and no
 admin override; inventing one would hand the issuer the price, which is
@@ -631,7 +731,25 @@ under-hedge and pocket the difference. The mitigations are operational,
 not protocol: staggered tranches (e.g. two DLCs offset by half a term, so
 only half the hedge can gap at once), maturities kept away from known
 event windows, and published hedge attestations so the market can price
-the operator's honesty. None of that is enforceable here, and this
+the operator's honesty.
+
+**Operator requirements (prior art: Ethena's hedge-operations practice,
+PEG-PRIOR-ART.md §2).** Alongside the staggered-tranche text above, an
+operator of a Phase B property under this spec is required — as an
+operator requirement, disclosed to holders, still not a protocol
+guarantee — to:
+
+- state a **maximum unhedged window**: the longest time the bond
+  exposure may sit unhedged after a roll gap, a failed roll, or a new
+  bond deposit, expressed in hours and published with the property's
+  other terms before issuance opens; and
+- keep a **hedge-ratio disclosure cadence**: publish the current hedge
+  ratio (hedged exposure ÷ bond exposure) at least once per epoch
+  (§7.1), in the same public place as the hedge attestations above, so a
+  holder can see the hedge decaying before they have to infer it from a
+  failure.
+
+None of that is enforceable here, and this
 document states the required wording for any user-facing material:
 
 > The DLC hedge is operator-side and is NOT a protocol guarantee. The
@@ -723,7 +841,10 @@ document states the required wording for any user-facing material:
    attestation round completion — all inside block connect/disconnect so
    §6.2's reorg discipline holds.
 7. RPC: create-payload helpers for 57–62 and the 54 trailing block;
-   read-only display of coverage, epoch queue, last attestation age.
+   read-only display of coverage, epoch queue, last attestation age, and
+   the current named coverage regime (§7.3: OPEN / CUSHION / RECOVERY),
+   plus the pending price and its activation epoch when one is pending
+   (§8.2).
 8. Tests: §11.8's list, plus §6.1 boundary arithmetic and §8.3 staleness
    deferral, plus fuzz targets for the types 57–62 and type 54 trailing
    block parsers (activation precondition, §11.8).
