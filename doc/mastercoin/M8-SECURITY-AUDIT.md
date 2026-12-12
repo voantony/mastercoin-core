@@ -68,6 +68,13 @@ These checks are now permanent tests: `TestRFC8032KnownAnswers` in
   non-subgroup points in `verify_cross_curve_dleq` (`L·P == identity` and
   `P != identity` for `T_ed`). Non-canonical encodings *are* rejected
   (probed: `y ≥ p` and wrong lengths raise `ValueError`) — that part **PASSED**.
+  **FIXED (job 20261212-0524, branch `muse/20261212-0524-m8-audit-fixes`):**
+  `ed_bytes_to_point` in BOTH implementations now rejects small-order
+  points at decode time via the cofactor check `[8]P == identity` (covers
+  orders 1, 2, 4, 8, including the identity). DLEQ verification inherits
+  the rejection for `T_ed` and every `R_ed`. Adversarial decode tests
+  (identity, order-2, both order-4 encodings) fail after the fix and
+  decoded before it, in both the Python and Rust suites.
 - **F12 — Info — the Ed layer reduces scalars mod L instead of rejecting
   out-of-range values** (`ed_scalar_mul` `xmr_swap.py:100`, `ed_mul_g`
   `xmr_swap.py:145`; probed `(L+1)·G == G`). Standard for a group-law API and
@@ -103,6 +110,13 @@ the `random` module anywhere in the file** (grep-verified).
   context/`T` boundary split is theoretically ambiguous. In practice the
   engine always uses a 32-byte `swap_id` as context. *Recommendation:*
   length-prefix (or hash the context separately) in the Rust port.
+  **FIXED (job 20261212-0524):** the transcript is now domain
+  `Mastercoin:CrossCurveDLEQ:v2` with an 8-byte big-endian length prefix
+  on EVERY field (domain, context, both statement points, every round
+  commitment), implemented byte-for-byte identically in Python and Rust.
+  The parity vectors were regenerated (commit notes record that F4
+  forced the regeneration) and the full parity suite passes
+  byte-for-byte against them.
 - **F5 — Low — context binding is opt-in at the API level.** `context`
   defaults to `b""` in both prove and verify (`xmr_swap.py:198, 229`). The
   challenge always binds `T_secp`/`T_ed`, so a proof cannot be transplanted
@@ -111,6 +125,13 @@ the `random` module anywhere in the file** (grep-verified).
   `spec.swap_id` as context (`lock_l2_escrow`), so the construction **as
   used** binds each proof to its swap. *Recommendation:* make `context`
   mandatory (no default) in the production port.
+  **FIXED (job 20261212-0524):** `context` is a required argument with
+  no default in Python prove/verify, an empty context raises in the
+  prover and never verifies; Rust prove returns `Err` and verify
+  returns `false` on an empty context. The engine already passed
+  `swap_id`; the parity-vector generator's V3 case (formerly an empty
+  context) now uses the named context `m8-parity-v3-ctx`. No other call
+  sites existed.
 - **F13 — Info — soundness budget.** 1-bit challenges × 64 rounds ⇒ soundness
   error 2⁻⁶⁴. The verifier's floor of 32 rounds (`xmr_swap.py:231`) permits
   2⁻³² configurations; keep 64 in production. Statistical hiding follows from
@@ -144,12 +165,25 @@ and binds `R + T`, the pubkey, and the message. Nonce source:
   (e.g. the issue-#30 build) to skip those steps. *Recommendation (not
   patched — API change is Antony's call):* give `extract` a verifying
   variant, or document the verify-first contract on the function itself.
+  **FIXED (job 20261212-0524):** Python `adaptor_extract` now takes the
+  pubkey, message and both `T` points and validates internally — the
+  completed signature must verify, the recovered scalar must lie in
+  [1, 2^192), and it must re-derive BOTH `T_secp` and `T_ed`; any
+  invalid input raises `ValueError` and no scalar is returned. The Rust
+  `adaptor_extract` already validated against both points and returned
+  `Option` (noted in its SECURITY NOTES); it is unchanged and its
+  adversarial tests cover the tampered/wrong-commitment cases.
 - **F6 — Low — `adaptor_complete` does not validate `t`**
   (`xmr_swap.py:314–320`): no range check and no check that `t·G` equals the
   supplied `T_secp_bytes`; `t` is silently reduced mod N (probed: `t + N`
   yields the identical signature). A wrong `t` produces a signature that
   simply fails downstream verification, so this fails safe, but the error
   surfaces far from its cause.
+  **FIXED (job 20261212-0524):** Python `adaptor_complete` raises
+  `ValueError` unless `t ∈ [1, N)` AND `t·G == T_secp`. Rust completion
+  takes the range-checked `AdaptorSecret` type (structural [1, 2^192)
+  enforcement) and now also returns `None` when `t` does not match the
+  committed `T_secp` point.
 - **F7 — Low — purely random adaptor nonces, no misuse resistance.**
   `adaptor_pre_sign` draws a fresh `os.urandom` nonce per signature
   (`xmr_swap.py:287` → `crypto.py:248`). That is sound while the OS CSPRNG is
@@ -158,6 +192,16 @@ and binds `R + T`, the pubkey, and the message. Nonce source:
   leak the key via `ŝ₁ − ŝ₂ = −(e₁ − e₂)·sk`. `pre_sign` also does not
   validate `sk ∈ [1, N)`. *Recommendation:* hedged nonce derivation in the
   Rust port.
+  **FIXED (job 20261212-0524, both implementations):** the nonce is now
+  `hash_scalar("Mastercoin:AdaptorNonce:v1", sk, msg, T_secp, CSPRNG(32))`
+  via the shared length-prefixing `hash_scalar` — the CSPRNG stays in
+  the mix, and the secret/message binding separates nonces even if the
+  CSPRNG repeats. Python `adaptor_pre_sign` also range-checks
+  `sk ∈ [1, N)`. Tests in both suites: two pre-signatures over the same
+  key/message/point yield different nonce points and both complete to
+  valid signatures. Parity vectors record the effective hedged nonce
+  (`ADAPTOR_K` / `ADAPTOR2_K`) so the Rust with-nonce entry point still
+  reproduces the Python signatures byte-for-byte.
 
 ## 4. Swap engine (`XMRMastercoinSwapEngine` / `XMRSwapEscrow`)
 
@@ -180,12 +224,28 @@ requires the maker's Schnorr signature over
   *immediately*. A taker who funds the XMR leg against such an escrow races
   an instant maker refund. *Recommendation:* require
   `refund_epoch > current_epoch` at lock time.
+  **FIXED (job 20261212-0524):** `lock_l2_escrow` raises `ValueError`
+  when `refund_epoch <= current_epoch`. Python engine only — the Rust
+  port has no swap engine (its `XMRSwapEscrow` is a state container;
+  the engine is a later stage), so there is no Rust mirror of this
+  check yet.
 - **F9 — Low — no claim deadline; post-timeout race is implicit.** Probed: a
   taker claim succeeds at epoch 60 against `refund_epoch = 20` if the maker
   has not refunded. After the timeout, claim and refund are a
   first-settler-wins race. That is defensible PoC semantics, but it is
   currently undocumented — a live build must state it explicitly, because
   the Monero leg's timing is outside this engine's view.
+  **FIXED in the state-machine sense directed for job 20261212-0524:**
+  claim/refund exclusivity is now explicit — both settlement paths go
+  through `_require_unsettled`, which raises the dedicated
+  `SwapAlreadySettledError` (a `ValueError` subclass) once a swap has
+  settled by either path, and state-transition tests cover
+  settle-by-claim-then-refund and settle-by-refund-then-claim. (The
+  base already rejected double settlement with a plain `ValueError`;
+  the fix names and pins the contract.) The post-timeout
+  first-settler-wins race itself and the Monero-leg timing remain
+  Stage D design work (issue #30), NOT settled by this fix. No Rust
+  mirror exists (no Rust engine yet).
 - **F10 — Info — the PoC engine never observes Monero.** There is no Monero
   view-key check, transaction proof, or confirmation count anywhere in the
   engine: L2 settlement security rests entirely on the adaptor cryptography
@@ -216,23 +276,36 @@ The Rust port is the production-secret path**; this code's role is the
 reference construction and test oracle for that port. (F11 — **High** if this
 layer were ever pointed at live secrets; Info within its stated PoC scope.)
 
+**F11 CLOSED-BY-RULE (job 20261212-0524):** the boundary is now enforced,
+not just stated. `enforce_test_only_environment()` in `xmr_swap.py` runs
+at `XMRMastercoinSwapEngine` construction and again in
+`lock_l2_escrow`: if `MASTERCOIN_POC_ENV` is `live`, `mainnet`,
+`production` or `prod`, or `MASTERCOIN_ALLOW_LIVE_SECRETS=1` is set,
+the engine raises `RuntimeError` and refuses to run. Default (unset) is
+test-only and runs normally. Exactly what this does NOT enforce: it
+cannot stop a caller from invoking the standalone cryptographic
+functions (`adaptor_pre_sign`, DLEQ prove, …) directly outside the
+engine — those remain reference implementations whose outputs must
+never be trusted with live secrets. **Python is reference/test-only and
+never handles live secrets; production is the Rust port.**
+
 ## 6. Findings summary
 
 | ID | Severity | Where | Status |
 |---|---|---|---|
 | F1 | Medium | `ed_mul_g` table overflow crash, `xmr_swap.py:138–156` | **Fixed here** + regression tests |
-| F2 | Medium | `adaptor_extract` validates nothing, `xmr_swap.py:335–337` | Open — Antony's decision (engine path is safe) |
-| F3 | Medium | No Ed25519 subgroup/small-order checks, `xmr_swap.py:121–130` | Open — Antony's decision |
-| F4 | Low | DLEQ hash lacks length prefixes, `xmr_swap.py:173–186` | Open — fix in Rust port |
-| F5 | Low | DLEQ context optional (default `b""`), `xmr_swap.py:198, 229` | Open — engine usage is safe |
-| F6 | Low | `adaptor_complete` doesn't validate `t`, `xmr_swap.py:314–320` | Open |
-| F7 | Low | Random-only adaptor nonces; no `sk` range check, `xmr_swap.py:283–292` | Open — hedge in Rust port |
-| F8 | Low | Lock accepts `refund_epoch ≤ current_epoch`, `xmr_swap.py:397–422` | Open |
-| F9 | Low | No claim deadline / implicit post-timeout race, `xmr_swap.py:424–461` | Open — document for live build |
-| F10 | Info | Engine has no Monero-side observation (by PoC design) | Scope note for issue #30 |
-| F11 | High* | Python layer non-constant-time, no zeroization | *Only if used with live secrets — stated limit, Rust is production |
-| F12 | Info | Ed scalars reduce mod L silently, `xmr_swap.py:100, 145` | Pinned by tests |
-| F13 | Info | DLEQ soundness 2⁻⁶⁴ @ 64 rounds; verifier floor is 32 | Keep 64 in production |
+| F2 | Medium | `adaptor_extract` validates nothing, `xmr_swap.py:335–337` | **FIXED in job 0524** (Python validates internally; Rust already validated) |
+| F3 | Medium | No Ed25519 subgroup/small-order checks, `xmr_swap.py:121–130` | **FIXED in job 0524** (both implementations reject small-order at decode) |
+| F4 | Low | DLEQ hash lacks length prefixes, `xmr_swap.py:173–186` | **FIXED in job 0524** (v2 length-prefixed transcript, both impls; parity vectors regenerated) |
+| F5 | Low | DLEQ context optional (default `b""`), `xmr_swap.py:198, 229` | **FIXED in job 0524** (context mandatory, both impls) |
+| F6 | Low | `adaptor_complete` doesn't validate `t`, `xmr_swap.py:314–320` | **FIXED in job 0524** (range + point-match, both impls) |
+| F7 | Low | Random-only adaptor nonces; no `sk` range check, `xmr_swap.py:283–292` | **FIXED in job 0524** (hedged nonce, both impls; Python `sk` range check) |
+| F8 | Low | Lock accepts `refund_epoch ≤ current_epoch`, `xmr_swap.py:397–422` | **FIXED in job 0524** (Python engine; no Rust engine exists yet) |
+| F9 | Low | No claim deadline / implicit post-timeout race, `xmr_swap.py:424–461` | **FIXED in job 0524** as claim/refund exclusivity (`SwapAlreadySettledError` + transition tests); live-chain race remains Stage D |
+| F10 | Info | Engine has no Monero-side observation (by PoC design) | Accepted/informational — scope note for issue #30 (confirmed job 0524, no code change) |
+| F11 | High* | Python layer non-constant-time, no zeroization | **CLOSED-BY-RULE in job 0524** — runtime guard refuses live/mainnet environments; Python is reference/test-only, Rust is production |
+| F12 | Info | Ed scalars reduce mod L silently, `xmr_swap.py:100, 145` | Accepted/informational — pinned by tests (confirmed job 0524, no code change) |
+| F13 | Info | DLEQ soundness 2⁻⁶⁴ @ 64 rounds; verifier floor is 32 | Accepted/informational — keep 64 in production (confirmed job 0524, no code change) |
 
 ## 7. Test coverage added
 
@@ -253,3 +326,29 @@ binary is not built on this machine (`FileNotFoundError` from
 `default_rust_bin()`, and the HTTP-daemon test's `rust_verifier_active`
 assertion downstream of the same missing binary). The M8 file itself is
 fully green: **21/21 passed**. Zero `src/` changes.
+
+## 8. Fix verification (job 20261212-0524, branch `muse/20261212-0524-m8-audit-fixes`)
+
+Every finding above carries at least one test that fails on the base
+branch and passes on the fix branch. Fail-before evidence was recorded
+two ways: (a) the new test file against base code fails at collection
+(`SwapAlreadySettledError` does not exist) and a standalone probe
+against the base implementation showed F2 returning a wrong scalar
+silently, F3 decoding the identity, F4 challenge bits identical to the
+legacy v1 raw-concatenation recomputation, F5 accepting a default
+empty context, F6 wrapping `t = N + 5` silently, and F11 constructing
+the engine under `MASTERCOIN_POC_ENV=mainnet`; F8's fail-before was
+probed in the original audit (§4). Pass-after, on the fix branch:
+
+- Python M8 file: **31 passed, 24 subtests** (base: 21 passed).
+- Full Python PoC suite: **55 passed / 13 failed**, versus the audit
+  branch's 45/13 and maintained's 26/13 — the 13 failures are the
+  identical pre-existing environmental set (poc-rs Rust binary not
+  built on the Lenovo host), not increased.
+- Rust poc-rs suite (cargo test --release, Linux): **39 passed /
+  0 failed**, versus base 38/0 (+1 new audit-fixes test); the DLEQ and
+  adaptor parity tests pass byte-for-byte against the regenerated
+  vectors. The Rust suite cannot run on the Lenovo host itself (no
+  cargo toolchain there — the same gap behind the 13 Python
+  environmental failures), so it was run on an identical crate copy
+  under Linux.

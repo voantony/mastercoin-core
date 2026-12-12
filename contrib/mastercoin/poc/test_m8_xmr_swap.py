@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import struct
 import unittest
+from unittest import mock
 
 from . import crypto, pq_kem
 from .v2 import HybridShieldedAddress, try_decrypt_envelope_pq
@@ -17,7 +20,9 @@ from .xmr_swap import (
     ED_G,
     ED_IDENTITY,
     ED_L,
+    ED_P,
     CrossCurveDLEQProof,
+    SwapAlreadySettledError,
     XMRMastercoinSwapEngine,
     XMRSwapSpec,
     adaptor_complete,
@@ -30,6 +35,7 @@ from .xmr_swap import (
     ed_mul_g,
     ed_point_to_bytes,
     ed_scalar_mul,
+    enforce_test_only_environment,
     generate_adaptor_secret,
     prove_cross_curve_dleq,
     verify_completed_adaptor_sig,
@@ -99,7 +105,10 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
         #    and atomically claims a fresh Blinded + 1,229B Hybrid PQ note on Mastercoin L2!
         completed_sig = adaptor_complete(pre_sig, t, t_secp)
         self.assertTrue(verify_completed_adaptor_sig(maker.address.spend_pk, spec.claim_message(), completed_sig))
-        self.assertEqual(adaptor_extract(pre_sig, completed_sig), t)
+        self.assertEqual(
+            adaptor_extract(pre_sig, completed_sig, maker.address.spend_pk, spec.claim_message(), t_secp, t_ed),
+            t,
+        )
 
         t_extracted, claim_note = engine.claim_l2_with_adaptor(swap_id, completed_sig)
         self.assertEqual(t_extracted, t)
@@ -246,9 +255,20 @@ class TestRFC8032KnownAnswers(unittest.TestCase):
 
 
 class TestEd25519EncodingEdges(unittest.TestCase):
-    def test_identity_round_trip(self) -> None:
-        enc = ed_point_to_bytes(ED_IDENTITY)
-        self.assertTrue(ed_equal(ed_bytes_to_point(enc), ED_IDENTITY))
+    def test_identity_and_small_order_encodings_rejected(self) -> None:
+        # M8 audit F3: the identity (order 1), the order-2 point (y = p-1)
+        # and the order-4 points (y = 0, either sign) all decoded before
+        # the fix; decoding must now reject every small-order encoding.
+        small_order = [
+            (1).to_bytes(32, "little"),               # identity, order 1
+            (ED_P - 1).to_bytes(32, "little"),        # y = -1, x = 0, order 2
+            (0).to_bytes(32, "little"),               # y = 0, sign 0, order 4
+            (1 << 255).to_bytes(32, "little"),        # y = 0, sign 1, order 4
+        ]
+        for enc in small_order:
+            with self.subTest(enc=enc.hex()[:16]):
+                with self.assertRaises(ValueError):
+                    ed_bytes_to_point(enc)
 
     def test_rejects_wrong_length(self) -> None:
         with self.assertRaises(ValueError):
@@ -351,7 +371,7 @@ class TestCrossCurveDLEQNegative(unittest.TestCase):
         for bad_t in (0, -1, 1 << 192):
             with self.subTest(bad_t=bad_t):
                 with self.assertRaises(ValueError):
-                    prove_cross_curve_dleq(bad_t, rounds=self.ROUNDS)
+                    prove_cross_curve_dleq(bad_t, context=b"neg-ctx", rounds=self.ROUNDS)
 
 
 class TestAdaptorSignatureNegative(unittest.TestCase):
@@ -369,14 +389,17 @@ class TestAdaptorSignatureNegative(unittest.TestCase):
         )
         # The completed-signature verifier rejects the tampered signature...
         self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, tampered))
-        # ...and extraction from it must not yield the real adaptor secret.
-        # NOTE (audit finding F2): adaptor_extract itself performs no
-        # validation — callers must verify first, as the swap engine does.
-        self.assertNotEqual(adaptor_extract(self.pre_sig, tampered), self.t)
+        # ...and since the F2 fix, adaptor_extract validates internally and
+        # raises instead of returning a (wrong) scalar.
+        t_ed = ed_point_to_bytes(ed_mul_g(self.t))
+        with self.assertRaises(ValueError):
+            adaptor_extract(self.pre_sig, tampered, self.pk, self.msg, self.t_secp, t_ed)
 
     def test_complete_with_wrong_secret_fails_verification(self) -> None:
-        wrong = adaptor_complete(self.pre_sig, self.t + 1, self.t_secp)
-        self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, wrong))
+        # Since the F6 fix, completing with a secret that does not match
+        # the committed adaptor point is an error at completion time.
+        with self.assertRaises(ValueError):
+            adaptor_complete(self.pre_sig, self.t + 1, self.t_secp)
 
     def test_pre_verify_binds_message_and_adaptor_point(self) -> None:
         self.assertTrue(adaptor_pre_verify(self.pk, self.t_secp, self.msg, self.pre_sig))
@@ -388,6 +411,183 @@ class TestAdaptorSignatureNegative(unittest.TestCase):
         self.assertFalse(adaptor_pre_verify(self.pk, b"\xff" * 33, self.msg, self.pre_sig))
         bad_sig = crypto.SchnorrProof(r_point=b"\xff" * 33, s=5)
         self.assertFalse(verify_completed_adaptor_sig(self.pk, self.msg, bad_sig))
+
+
+class TestM8AuditFixes0524(unittest.TestCase):
+    """Fail-before / pass-after tests for the M8 audit fixes (job 0524).
+
+    Every test in this class fails against the base branch
+    muse/20261211-1757-m8-security-audit and passes with the fixes,
+    except the F9 exclusivity tests, whose SwapAlreadySettledError type
+    is the new part (the base raised a plain ValueError).
+    """
+
+    ROUNDS = 32
+
+    def setUp(self) -> None:
+        self.sk = 123456789012345678901234567890
+        self.pk = crypto.point_to_bytes(crypto.mul_G(self.sk))
+        self.msg = b"audit-fixes-msg"
+        self.t, self.t_secp, self.t_ed = generate_adaptor_secret()
+        self.pre_sig = adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+
+    # F2 — adaptor_extract validates internally
+    def test_f2_extract_rejects_wrong_points_and_bad_sig(self) -> None:
+        completed = adaptor_complete(self.pre_sig, self.t, self.t_secp)
+        self.assertEqual(
+            adaptor_extract(self.pre_sig, completed, self.pk, self.msg, self.t_secp, self.t_ed),
+            self.t,
+        )
+        _t2, t2_secp, t2_ed = generate_adaptor_secret()
+        with self.assertRaises(ValueError):
+            adaptor_extract(self.pre_sig, completed, self.pk, self.msg, t2_secp, self.t_ed)
+        with self.assertRaises(ValueError):
+            adaptor_extract(self.pre_sig, completed, self.pk, self.msg, self.t_secp, t2_ed)
+        with self.assertRaises(ValueError):
+            adaptor_extract(self.pre_sig, completed, self.pk, b"other-msg", self.t_secp, self.t_ed)
+        tampered = crypto.SchnorrProof(r_point=completed.r_point, s=(completed.s + 1) % crypto.N)
+        with self.assertRaises(ValueError):
+            adaptor_extract(self.pre_sig, tampered, self.pk, self.msg, self.t_secp, self.t_ed)
+
+    # F3 — small-order decode rejection also protects DLEQ verification
+    def test_f3_dleq_rejects_small_order_t_ed(self) -> None:
+        t_secp, t_ed, proof = prove_cross_curve_dleq(self.t, context=b"f3-ctx", rounds=self.ROUNDS)
+        identity_enc = (1).to_bytes(32, "little")
+        self.assertFalse(verify_cross_curve_dleq(t_secp, identity_enc, proof, context=b"f3-ctx"))
+        self.assertTrue(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b"f3-ctx"))
+
+    # F4 — Fiat-Shamir transcript is length-prefixed with a v2 domain
+    def test_f4_challenge_bits_match_length_prefixed_v2(self) -> None:
+        _ts, _te, proof = prove_cross_curve_dleq(self.t, context=b"f4-ctx", rounds=self.ROUNDS)
+        t_secp = crypto.point_to_bytes(crypto.mul_G(self.t))
+        t_ed = ed_point_to_bytes(ed_mul_g(self.t))
+        # Independent recomputation of the v2 length-prefixed transcript.
+        h = hashlib.sha256()
+        for field in [b"Mastercoin:CrossCurveDLEQ:v2", b"f4-ctx", t_secp, t_ed] + [
+            x for pair in zip(proof.r_secp, proof.r_ed) for x in pair
+        ]:
+            h.update(struct.pack(">Q", len(field)))
+            h.update(field)
+        stream = hashlib.shake_256(h.digest()).digest((proof.rounds + 7) // 8)
+        expected = [(stream[i >> 3] >> (i & 7)) & 1 for i in range(proof.rounds)]
+        self.assertEqual(proof.challenge_bits(t_secp, t_ed, b"f4-ctx"), expected)
+        # And the legacy v1 raw-concatenation transcript gives different bits.
+        h1 = hashlib.sha256()
+        h1.update(b"Mastercoin:CrossCurveDLEQ:v1")
+        h1.update(b"f4-ctx")
+        h1.update(t_secp)
+        h1.update(t_ed)
+        for rs, re in zip(proof.r_secp, proof.r_ed):
+            h1.update(rs)
+            h1.update(re)
+        stream1 = hashlib.shake_256(h1.digest()).digest((proof.rounds + 7) // 8)
+        legacy = [(stream1[i >> 3] >> (i & 7)) & 1 for i in range(proof.rounds)]
+        self.assertNotEqual(proof.challenge_bits(t_secp, t_ed, b"f4-ctx"), legacy)
+
+    # F5 — context is mandatory
+    def test_f5_context_mandatory(self) -> None:
+        with self.assertRaises(ValueError):
+            prove_cross_curve_dleq(self.t, context=b"", rounds=self.ROUNDS)
+        with self.assertRaises(TypeError):
+            prove_cross_curve_dleq(self.t, rounds=self.ROUNDS)  # type: ignore[call-arg]
+        t_secp, t_ed, proof = prove_cross_curve_dleq(self.t, context=b"f5-ctx", rounds=self.ROUNDS)
+        self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b""))
+
+    # F6 — adaptor_complete validates t
+    def test_f6_complete_validates_t(self) -> None:
+        for bad_t in (0, -1, crypto.N, crypto.N + 5):
+            with self.subTest(bad_t=bad_t):
+                with self.assertRaises(ValueError):
+                    adaptor_complete(self.pre_sig, bad_t, self.t_secp)
+
+    # F7 — hedged nonces: same adaptor, different randomness, both valid
+    def test_f7_hedged_nonce_completions_differ_and_verify(self) -> None:
+        pre_a = adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+        pre_b = adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+        self.assertNotEqual(pre_a.r_point, pre_b.r_point)
+        comp_a = adaptor_complete(pre_a, self.t, self.t_secp)
+        comp_b = adaptor_complete(pre_b, self.t, self.t_secp)
+        self.assertNotEqual(comp_a.r_point, comp_b.r_point)
+        self.assertTrue(verify_completed_adaptor_sig(self.pk, self.msg, comp_a))
+        self.assertTrue(verify_completed_adaptor_sig(self.pk, self.msg, comp_b))
+        with self.assertRaises(ValueError):
+            adaptor_pre_sign(0, self.t_secp, self.msg)
+        with self.assertRaises(ValueError):
+            adaptor_pre_sign(crypto.N, self.t_secp, self.msg)
+
+    def _engine_with_locked_swap(self, refund_epoch: int = 60, current_epoch: int = 50):
+        maker, _msk, maker_addr = _make_pq_wallet("Maker-F", b"m8-fixes-maker")
+        taker, _tsk, taker_addr = _make_pq_wallet("Taker-F", b"m8-fixes-taker")
+        engine = XMRMastercoinSwapEngine(initial_epoch=current_epoch)
+        swap_id = hashlib.sha256(b"audit-fixes-swap").digest()
+        t, _t_secp0, _t_ed0 = generate_adaptor_secret()
+        t_secp2, t_ed2, dleq = prove_cross_curve_dleq(t, context=swap_id, rounds=64)
+        spec = XMRSwapSpec(
+            swap_id=swap_id,
+            l2_asset_id=31,
+            l2_amount=1_000_000,
+            xmr_piconeros=1_000_000_000,
+            t_secp_bytes=t_secp2,
+            t_ed_bytes=t_ed2,
+            maker_pk=maker.address.spend_pk,
+            taker_address=taker_addr,
+            maker_refund_address=maker_addr,
+            refund_epoch=refund_epoch,
+        )
+        pre_sig = adaptor_pre_sign(maker.spend_sk, t_secp2, spec.claim_message())
+        return engine, maker, spec, dleq, pre_sig, t
+
+    # F8 — lock rejects refund_epoch <= current_epoch
+    def test_f8_lock_rejects_expired_refund_epoch(self) -> None:
+        for bad_epoch in (50, 49):
+            engine, _m, spec, dleq, pre_sig, _t = self._engine_with_locked_swap(
+                refund_epoch=bad_epoch, current_epoch=50
+            )
+            with self.subTest(bad_epoch=bad_epoch):
+                with self.assertRaises(ValueError):
+                    engine.lock_l2_escrow(spec, dleq, pre_sig)
+        engine, _m, spec, dleq, pre_sig, _t = self._engine_with_locked_swap(
+            refund_epoch=51, current_epoch=50
+        )
+        engine.lock_l2_escrow(spec, dleq, pre_sig)  # future epoch locks fine
+
+    # F9 — claim/refund exclusivity, both orders
+    def test_f9_settle_by_claim_then_refund_attempt_errors(self) -> None:
+        engine, maker, spec, dleq, pre_sig, t = self._engine_with_locked_swap()
+        engine.lock_l2_escrow(spec, dleq, pre_sig)
+        completed = adaptor_complete(pre_sig, t, spec.t_secp_bytes)
+        engine.claim_l2_with_adaptor(spec.swap_id, completed)
+        ref_ctx = b"Mastercoin:XMRSwapRefund:v1" + spec.swap_id + (60).to_bytes(8, "big")
+        ref_sig = crypto.prove_schnorr(maker.spend_sk, ref_ctx)
+        engine.advance_epoch(10)
+        with self.assertRaises(SwapAlreadySettledError):
+            engine.refund_maker_after_timeout(spec.swap_id, ref_sig)
+
+    def test_f9_settle_by_refund_then_claim_attempt_errors(self) -> None:
+        engine, maker, spec, dleq, pre_sig, t = self._engine_with_locked_swap()
+        engine.lock_l2_escrow(spec, dleq, pre_sig)
+        ref_ctx = b"Mastercoin:XMRSwapRefund:v1" + spec.swap_id + (60).to_bytes(8, "big")
+        ref_sig = crypto.prove_schnorr(maker.spend_sk, ref_ctx)
+        engine.advance_epoch(10)
+        engine.refund_maker_after_timeout(spec.swap_id, ref_sig)
+        completed = adaptor_complete(pre_sig, t, spec.t_secp_bytes)
+        with self.assertRaises(SwapAlreadySettledError):
+            engine.claim_l2_with_adaptor(spec.swap_id, completed)
+
+    # F11 — runtime guard refuses live/mainnet environments
+    def test_f11_engine_refuses_live_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"MASTERCOIN_POC_ENV": "mainnet"}):
+            with self.assertRaises(RuntimeError):
+                XMRMastercoinSwapEngine()
+            with self.assertRaises(RuntimeError):
+                enforce_test_only_environment()
+        with mock.patch.dict(os.environ, {"MASTERCOIN_ALLOW_LIVE_SECRETS": "1"}):
+            with self.assertRaises(RuntimeError):
+                XMRMastercoinSwapEngine()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MASTERCOIN_POC_ENV", None)
+            os.environ.pop("MASTERCOIN_ALLOW_LIVE_SECRETS", None)
+            XMRMastercoinSwapEngine()  # default test environment is fine
 
 
 if __name__ == "__main__":
